@@ -7,4 +7,4 @@
 - [kitty](./kitty/): Install Kitty and configure Ubuntu GNOME menu entries, PATH, shortcuts, context menu, and personal settings.
 - [reencode_videos.py](./reencode_videos.py): Use Python control `ffmpeg` CLI to reencode videos.
 - [setup_clash.sh](./setup_clash.sh): Automatically install clash-core and configure url to auto update subscription.
-- [tinyimg](./tinyimg/tinyimg.py): Batch compress images via the TinyPNG API with optional local resizing and `*_origin` backups.
+- [tinyimg](./tinyimg/tinyimg.py): Batch compress images offline by default (perceptual SSIM + MozJPEG/libimagequant/oxipng/WebP/AVIF/JXL) or via the TinyPNG API (`--online`), with optional local resizing and `*_origin` backups.

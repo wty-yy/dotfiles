@@ -1,0 +1,7 @@
+pillow
+numpy
+mozjpeg-lossless-optimization
+imagequant
+pyoxipng
+pillow-avif-plugin
+imagecodecs
