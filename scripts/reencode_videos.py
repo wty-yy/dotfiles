@@ -9,7 +9,7 @@
 6. --nvidia / --cpu: 手动指定 NVIDIA GPU 或强制 CPU 编码（默认自动检测 GPU 并回退 CPU）
 7. --fps: 指定输出视频帧率，例如 30、60；不传则保持原视频帧率
 8. --resolution: 指定输出分辨率短边，仅支持 1080、720、360；横向按高度缩放，纵向按宽度缩放
-9. --output-ext: 指定输出文件扩展名，例如 mp4 或 .mkv（默认 mp4）
+9. -o, --output-ext: 指定输出文件扩展名，例如 mp4 或 .mkv（默认 mp4）
 10. --suffix: 指定输出文件名的追加后缀，默认 _encoded
 11. --crop-top-left / --crop-bottom-right: 指定裁剪区域左上角和右下角坐标
 12. --start-time / --end-time: 指定提取时间段，支持 h:m:s、m:s、s 及小数秒（如 12.5）
@@ -888,7 +888,7 @@ def main():
     parser.add_argument("--crf", type=int, default=None, help="视频质量参数（默认 HEVC 下 GPU CQ=34 / CPU CRF=26；常规编码器默认 23，越小画质越高）")
     parser.add_argument("--fps", type=int, help="输出视频帧率，例如 30、60；不传则保持原视频帧率")
     parser.add_argument("--resolution", type=int, choices=[1080, 720, 360], help="输出分辨率短边，仅支持 1080、720、360；横向按高度缩放，纵向按宽度缩放")
-    parser.add_argument("--output-ext", default="mp4", help="输出文件扩展名，例如 mp4 或 .mkv（默认: mp4；传空字符串则保持原扩展名）")
+    parser.add_argument("-o", "--output-ext", default="mp4", help="输出文件扩展名，例如 mp4 或 .mkv（默认: mp4；传空字符串则保持原扩展名）")
     parser.add_argument("--suffix", default="_encoded", help="输出文件名的追加后缀（默认: _encoded）")
     parser.add_argument("--rotation", type=int, nargs='?', const=90, default=0, choices=[0, 90, 180, 270], help="逆时针旋转角度；仅传 --rotation 时默认 90 度，不传则不旋转。先旋转再缩放和裁剪")
     parser.add_argument("--crop-top-left", nargs=2, type=int, metavar=("X1", "Y1"), help="裁剪区域左上角坐标，例如: --crop-top-left 100 50")

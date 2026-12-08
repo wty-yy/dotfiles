@@ -1,5 +1,8 @@
 ## CHANGELOG
 
+- 2026.12.8: 更新 [scripts/auto_remote_config](./scripts/auto_remote_config/)，新增 `tigervnc-damage-polling.patch`（`UseDamage` 开关）并在启动脚本中默认启用 `-UseDamage 0` 轮询抓屏以规避 XCB 断言断连，同步完善带 VNC 认证的测试与中英文文档；同步 [.tmux/.tmux.conf.local](./.tmux/.tmux.conf.local) 启用 `tmux-yank`、更新 [vimrc](./vimrc) `;y` 为 `tmux load-buffer -w -`，为 [scripts/reencode_videos.py](./scripts/reencode_videos.py) 补充 `-o` 输出扩展名简写，并补全 [scripts/README.md](./scripts/README.md) 索引
+- 2026.12.1: 更新 [scripts/reencode_videos.py](./scripts/reencode_videos.py)，默认改为 HEVC 10-bit GPU/CPU 自动检测高效压缩（支持 `hevc_nvenc` / `libx265` 自动回退、`hvc1` + `faststart` 及自动旋正）并修复相关问题
+- 2026.11.10: 修复 [scripts/auto_remote_config](./scripts/auto_remote_config/)，新增 `tigervnc-keymap-recovery.patch` 与自动化测试，支持 TigerVNC 异常退出后恢复临时 keymap 槽位
 - 2026.10.21: 更新 [docker/isaaclab](./docker/isaaclab/)，移除 `ovphysx`、`ovrtx`、`ovstage`，消除 `ovphysx` 与 Isaac Sim 的 `packaging` 版本冲突，保留 IsaacSim PhysX 与 Newton
 - 2026.10.21: 修复 [docker/isaaclab](./docker/isaaclab/)，新增 `uv-constraints.txt` 固定 `numpy==2.3.1`、`packaging==26.0` 等 Isaac Sim 6.2 运行时依赖，避免 uv overrides 选择不兼容版本导致 numba/IsaacSim 无法导入
 - 2026.10.20: 更新 [docker/ubuntu](./docker/ubuntu/)，构建上下文改为仓库根目录，镜像直接使用仓库的 `vimrc`、`vim/` 和 `.tmux/` 配置，并默认启用 tmux 鼠标支持

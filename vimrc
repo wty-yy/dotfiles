@@ -98,7 +98,7 @@ set noerrorbells visualbell t_vb=
 set mouse+=a
 
 " 设置剪贴命令
-map ;y :!/mnt/c/Windows/System32/clip.exe <cr>u
+xnoremap ;y y:<C-u>call system('tmux load-buffer -w -', getreg('"'))<CR>
 map ;p :read !/mnt/c/Windows/System32/paste.exe <cr>i<bs><esc>l
 map! ;p <esc>:read !/mnt/c/Windows/System32/paste.exe <cr>i<bs><esc>l
 
