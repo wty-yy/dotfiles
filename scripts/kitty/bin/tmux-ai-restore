@@ -1,0 +1,405 @@
+#!/usr/bin/python3
+"""Scheme A post-restore hook: pre-fill saved AI resume commands WITHOUT Enter.
+
+Called automatically by tmux-resurrect's @resurrect-hook-post-restore-all hook
+or invoked via `tmux-ai-resume --prefill`. Strictly idempotent: skips any pane
+that is not at an idle shell, already has prefilled text, or already has user
+input on the prompt line. Never presses Enter.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+IDLE_SHELLS = {"zsh", "bash", "fish", "sh", "dash"}
+UUID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+# Prompt terminators commonly used by Powerlevel10k, Oh-My-Zsh, bash, fish
+UNICODE_PROMPT_DELIMS = ("\ue0b0", "❯", "➜", "λ")
+ASCII_PROMPT_DELIM_RE = re.compile(r"[$%#](?=\s|$)")
+ANY_AI_RESUME_RE = re.compile(
+    r"^(?:agy2?\s+--conversation=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|codex\s+resume\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|claude\s+(?:--resume\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|--continue))$",
+    re.IGNORECASE,
+)
+LATEST_FILENAME = "ai_sessions_latest.json"
+
+
+def run_cmd(args: list[str], timeout: float = 5.0) -> tuple[int, str]:
+    proc = subprocess.run(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return proc.returncode, proc.stdout
+
+
+def get_resurrect_dir() -> Path:
+    rc, opt = run_cmd(["tmux", "show-option", "-gqv", "@resurrect-dir"])
+    opt = opt.strip() if rc == 0 else ""
+    home = str(Path.home())
+    if opt:
+        return Path(opt.replace("$HOME", home).replace("~", home))
+    legacy = Path.home() / ".tmux" / "resurrect"
+    if legacy.is_dir():
+        return legacy
+    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(xdg) / "tmux" / "resurrect"
+
+
+def get_pane_map() -> dict[str, dict[str, Any]]:
+    fmt = "\t".join([
+        "#{session_name}:#{window_index}.#{pane_index}",
+        "#{pane_pid}",
+        "#{pane_current_command}",
+        "#{pane_dead}",
+        "#{pane_in_mode}",
+        "#{cursor_x}",
+        "#{cursor_y}",
+        "#{pane_width}",
+    ])
+    rc, out = run_cmd(["tmux", "list-panes", "-a", "-F", fmt])
+    if rc != 0:
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 8:
+            continue
+        target, pid_s, cmd, dead_s, mode_s, cx_s, cy_s, pw_s = parts[:8]
+        try:
+            result[target] = {
+                "target": target,
+                "pane_pid": int(pid_s),
+                "cmd": cmd,
+                "dead": dead_s == "1",
+                "in_mode": mode_s == "1",
+                "cursor_x": int(cx_s),
+                "cursor_y": int(cy_s),
+                "pane_width": int(pw_s),
+            }
+        except ValueError:
+            continue
+    return result
+
+
+def get_ppid_children() -> dict[int, list[int]]:
+    rc, out = run_cmd(["ps", "-eo", "pid=,ppid="])
+    if rc != 0:
+        return {}
+    children: dict[int, list[int]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+    return children
+
+
+def is_pane_shell_idle(pane: dict[str, Any], children_map: dict[int, list[int]]) -> bool:
+    if pane["dead"] or pane["in_mode"]:
+        return False
+    if pane["cmd"] not in IDLE_SHELLS:
+        return False
+    if children_map.get(pane["pane_pid"]):
+        return False
+    return True
+
+
+def display_width(text: str) -> int:
+    cols = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        cols += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return cols
+
+
+def slice_by_display_cols(text: str, max_cols: int) -> str:
+    """Slice terminal line up to display column `max_cols` (handles CJK wide chars)."""
+    if max_cols <= 0:
+        return ""
+    cols = 0
+    out: list[str] = []
+    for ch in text:
+        if unicodedata.combining(ch):
+            w = 0
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            w = 2
+        else:
+            w = 1
+        if cols + w > max_cols:
+            break
+        out.append(ch)
+        cols += w
+    return "".join(out)
+
+
+def find_prompt_delim(text: str) -> int:
+    pos = max((text.rfind(d) for d in UNICODE_PROMPT_DELIMS), default=-1)
+    if pos >= 0:
+        return pos
+    m = ASCII_PROMPT_DELIM_RE.search(text)
+    return m.start() if m else -1
+
+
+def extract_active_prompt_input(pane: dict[str, Any]) -> tuple[bool, bool, str]:
+    """Return (capture_ok, found_prompt, typed_text) from only the active prompt buffer."""
+    cy = pane["cursor_y"]
+    cx = pane["cursor_x"]
+    pw = pane.get("pane_width", 0)
+    start = max(0, cy - 3)
+    rc, captured = run_cmd([
+        "tmux", "capture-pane", "-p", "-t", f"={pane['target']}", "-S", str(start), "-E", str(cy)
+    ])
+    if rc != 0:
+        return False, False, ""
+
+    lines = captured.splitlines()
+    idx = cy - start
+    if not lines or idx < 0 or idx >= len(lines):
+        return True, False, ""
+
+    cur_prefix = slice_by_display_cols(lines[idx], cx)
+    delim = find_prompt_delim(cur_prefix)
+    if delim >= 0:
+        return True, True, cur_prefix[delim + 1:].strip()
+
+    # Handle wrapped active command lines only when current row has no delimiter
+    # and every wrapped row above reached the pane right margin.
+    may_be_wrapped = bool(cur_prefix.strip()) or (
+        cx == 0 and idx > 0 and pw > 0 and display_width(lines[idx - 1]) >= pw - 1
+    )
+    if may_be_wrapped and pw > 0:
+        for k in range(idx - 1, -1, -1):
+            row_w = display_width(lines[k])
+            if row_w < pw - 1:
+                break
+            d = find_prompt_delim(lines[k])
+            if d >= 0:
+                buf = lines[k][d + 1:]
+                if row_w < pw:
+                    buf += " "
+                for m_idx in range(k + 1, idx):
+                    buf += lines[m_idx]
+                    if display_width(lines[m_idx]) < pw:
+                        buf += " "
+                buf += cur_prefix
+                return True, True, buf.strip()
+
+    return True, False, cur_prefix.strip()
+
+
+def inspect_prompt_state(pane: dict[str, Any], resume_cmd: str) -> str:
+    """Return 'empty', 'already-prefilled', or 'user-input'."""
+    capture_ok, found_prompt, typed = extract_active_prompt_input(pane)
+    if not capture_ok:
+        return "user-input"
+
+    norm_typed = re.sub(r"\s+", " ", typed.strip())
+    if not found_prompt:
+        return "user-input" if norm_typed else "empty"
+    if not norm_typed:
+        return "empty"
+
+    norm_cmd = re.sub(r"\s+", " ", (resume_cmd or "").strip())
+    if norm_cmd:
+        # Bare commands ('agy', 'agy2', 'codex') require exact trimmed match
+        if " " not in norm_cmd and not UUID_RE.search(norm_cmd):
+            if norm_typed == norm_cmd:
+                return "already-prefilled"
+        elif norm_typed.lower() == norm_cmd.lower():
+            return "already-prefilled"
+
+    if ANY_AI_RESUME_RE.fullmatch(norm_typed):
+        return "already-prefilled"
+    return "user-input"
+
+
+def prefill_panes(
+    records: list[dict[str, Any]],
+    wait_sec: float = 5.0,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    stats = {
+        "total": len(records),
+        "prefilled": 0,
+        "skipped_already_prefilled": 0,
+        "skipped_running_or_busy": 0,
+        "skipped_user_input": 0,
+        "skipped_missing": 0,
+    }
+    if not records:
+        return stats
+
+    # Single parallel readiness wait loop across all target panes (bounded by wait_sec)
+    deadline = time.monotonic() + max(0.0, wait_sec)
+    pending = {r["target"]: r for r in records if r.get("target") and r.get("resume_cmd")}
+    ready: dict[str, dict[str, Any]] = {}
+
+    while pending:
+        pane_map = get_pane_map()
+        children_map = get_ppid_children()
+        for target in list(pending.keys()):
+            pane = pane_map.get(target)
+            if pane is not None and is_pane_shell_idle(pane, children_map):
+                # Require prompt rendered or a tiny settle grace so zsh init finishes
+                ready[target] = pane
+                del pending[target]
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
+    # Brief 0.3s settle for freshly launched login shells (zsh/p10k prompt render)
+    if ready and wait_sec > 0:
+        time.sleep(0.3)
+
+    # Refresh final state before sending keys
+    pane_map = get_pane_map()
+    children_map = get_ppid_children()
+
+    for rec in records:
+        target = rec.get("target", "")
+        resume_cmd = rec.get("resume_cmd", "").strip()
+        if not target or not resume_cmd:
+            stats["skipped_missing"] += 1
+            continue
+
+        pane = pane_map.get(target)
+        if pane is None:
+            stats["skipped_missing"] += 1
+            continue
+
+        if not is_pane_shell_idle(pane, children_map):
+            stats["skipped_running_or_busy"] += 1
+            continue
+
+        prompt_state = inspect_prompt_state(pane, resume_cmd)
+        if prompt_state == "already-prefilled":
+            stats["skipped_already_prefilled"] += 1
+            continue
+        if prompt_state == "user-input":
+            stats["skipped_user_input"] += 1
+            continue
+
+        if not dry_run:
+            # Literal send-keys WITHOUT Enter (Scheme A)
+            run_cmd(["tmux", "send-keys", "-t", f"={target}", "-l", "--", resume_cmd])
+        stats["prefilled"] += 1
+
+    return stats
+
+
+def get_armed_stamp_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not os.path.isdir(runtime_dir):
+        runtime_dir = "/tmp"
+    return Path(runtime_dir) / "tmux-ai-armed"
+
+
+def touch_armed_stamp() -> None:
+    stamp = get_armed_stamp_path()
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch(exist_ok=True)
+    except OSError:
+        pass
+
+
+def notify_tmux(message: str, delayed: bool = False) -> None:
+    if delayed:
+        # Delay slightly so message is visible after tmux-resurrect's own banner
+        try:
+            subprocess.Popen(
+                ["/bin/sh", "-c", 'sleep 1.2; tmux display-message -- "$1" >/dev/null 2>&1', "_", message],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+    else:
+        run_cmd(["tmux", "display-message", "--", message])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Pre-fill saved tmux AI resume commands without pressing Enter (Scheme A)."
+    )
+    parser.add_argument("--file", type=Path, default=None, help="Snapshot JSON path (default: latest)")
+    parser.add_argument("--session", default=None, help="Restrict to a single tmux session")
+    parser.add_argument("--target", default=None, help="Restrict to a single tmux target (session:win.pane)")
+    parser.add_argument("--wait-sec", type=float, default=5.0, help="Max seconds to wait for shells (default: 5)")
+    parser.add_argument("--dry-run", action="store_true", help="Report actions without sending keys")
+    parser.add_argument("--no-notify", action="store_true", help="Do not send tmux display-message")
+    parser.add_argument("--quiet", "-q", action="store_true", help="Suppress stdout summary")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Always print stdout summary")
+    args = parser.parse_args()
+
+    snap_path = args.file or (get_resurrect_dir() / LATEST_FILENAME)
+    if not snap_path.is_file():
+        if not args.quiet and (args.verbose or sys.stdout.isatty()):
+            print(f"tmux-ai-restore: snapshot not found: {snap_path}", file=sys.stderr)
+        return 0
+
+    try:
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+        records = data.get("panes", []) if isinstance(data, dict) else []
+    except (OSError, json.JSONDecodeError) as exc:
+        if not args.quiet and (args.verbose or sys.stdout.isatty()):
+            print(f"tmux-ai-restore: failed to read {snap_path}: {exc}", file=sys.stderr)
+        elif not args.no_notify:
+            notify_tmux(f"tmux-ai-restore: failed to read {snap_path.name}", delayed=True)
+        return 1
+
+    if args.session:
+        records = [r for r in records if r.get("session") == args.session]
+    if args.target:
+        records = [r for r in records if r.get("target") == args.target]
+
+    stats = prefill_panes(records, wait_sec=args.wait_sec, dry_run=args.dry_run)
+
+    if not args.dry_run and (stats["total"] == 0 or stats["skipped_missing"] < stats["total"]):
+        touch_armed_stamp()
+
+    msg = (
+        f"AI panes pre-filled ({stats['prefilled']}/{stats['total']}): "
+        "press Enter in any pane to resume, or run tmux-ai-resume"
+    )
+    if not args.no_notify and not args.dry_run and stats["prefilled"] > 0:
+        # When invoked non-interactively by resurrect hook, delay banner slightly
+        notify_tmux(msg, delayed=not sys.stdout.isatty())
+
+    if not args.quiet and (args.verbose or sys.stdout.isatty()):
+        prefix = "[dry-run] " if args.dry_run else ""
+        print(
+            f"{prefix}tmux-ai-restore: prefilled={stats['prefilled']}/{stats['total']} "
+            f"(already_prefilled={stats['skipped_already_prefilled']}, "
+            f"busy_or_running={stats['skipped_running_or_busy']}, "
+            f"user_input={stats['skipped_user_input']}, "
+            f"missing={stats['skipped_missing']})"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

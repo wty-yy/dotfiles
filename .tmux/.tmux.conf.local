@@ -388,7 +388,19 @@ tmux_conf_uninstall_plugins_on_reload=true
 set -g @plugin 'tmux-plugins/tmux-yank'
 set -g @plugin 'tmux-plugins/tmux-resurrect'
 set -g @plugin 'tmux-plugins/tmux-continuum'
-# set -g @continuum-restore 'on'
+
+# >>> kitty-tmux-session >>>
+# Scheme A: tmux layout, scrollback & AI conversation persistence.
+# Preserves panes, scrollback, and pre-fills exact AI resume commands
+# (agy / agy2 / codex / claude) without auto-pressing Enter on restore.
+# Use `tmux-ai-resume --list | --prefill | --run` for interactive control.
+set -g history-limit 20000
+set -g @resurrect-capture-pane-contents 'on'
+set -g @resurrect-processes 'false'
+set -g @continuum-restore 'on'
+set -g @resurrect-hook-post-save-all '~/.local/bin/tmux-ai-save'
+set -g @resurrect-hook-post-restore-all '~/.local/bin/tmux-ai-restore'
+# <<< kitty-tmux-session <<<
 
 
 # -- custom variables ----------------------------------------------------------

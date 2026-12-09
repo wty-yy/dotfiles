@@ -1,0 +1,852 @@
+#!/usr/bin/env python3
+"""Save live Kitty OS windows, tabs, SSH commands, and exact Tmux session attachments.
+
+Supports:
+  1. Primary mode: Kitty local-socket remote control (`kitten @ --to unix:... ls`)
+     capturing exact OS windows, tab order, custom tab titles, layouts, splits,
+     focused tab, CWDs, and foreground processes.
+  2. Immediate `/proc` fallback mode: captures live Kitty instances launched before
+     `listen_on` was enabled, resolving child shell tabs, SSH targets, and exact
+     attached Tmux sessions (`tmux list-clients`).
+  3. Hybrid mode: seamlessly combines socket-enabled and legacy Kitty instances
+     without losing any window.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import shlex
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+DEFAULT_OUT_DIR = HOME / ".local/share/kitty"
+BACKUPS_TO_KEEP = 30
+TMUX_ATTACH_BIN = str(HOME / ".local/bin/kitty-tmux-attach")
+PREFILL_CMD_BIN = str(HOME / ".local/bin/kitty-prefill-cmd")
+KITTEN_BIN = str(HOME / ".local/kitty.app/bin/kitten")
+if not os.path.isfile(KITTEN_BIN):
+    KITTEN_BIN = "kitten"
+
+INTERNAL_KITTEN_ARGS = {"__atexit__", "__watch_conf__"}
+SHELL_COMMS = {"zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh"}
+SSH_FLAGS_WITH_ARG = {
+    "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J",
+    "-L", "-l", "-m", "-O", "-o", "-P", "-p", "-Q", "-R", "-S", "-W", "-w",
+}
+
+
+def sanitize_single_line(text: str) -> str:
+    return " ".join(text.replace("\r", " ").replace("\n", " ").split())
+
+
+def format_launch_arg(arg: str) -> str:
+    if not arg:
+        return "''"
+    if all(c.isalnum() or c in "_./:@%+=,-" for c in arg):
+        return arg
+    return shlex.quote(arg)
+
+
+def safe_cwd(path: str | None) -> str:
+    if path:
+        cleaned = path.replace("\r", "").replace("\n", "")
+        if os.path.isdir(cleaned):
+            return cleaned
+    return str(HOME)
+
+
+def read_proc_table() -> dict[int, dict[str, Any]]:
+    """Snapshot processes owned by current UID from /proc (stdlib-only)."""
+    my_uid = os.getuid()
+    procs: dict[int, dict[str, Any]] = {}
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if st.st_uid != my_uid:
+            continue
+
+        pdir = f"/proc/{pid}"
+        try:
+            with open(f"{pdir}/stat", "r", encoding="utf-8", errors="replace") as f:
+                stat_raw = f.read()
+            lparen = stat_raw.find("(")
+            rparen = stat_raw.rfind(")")
+            if lparen == -1 or rparen == -1:
+                continue
+            comm = stat_raw[lparen + 1 : rparen]
+            rest = stat_raw[rparen + 2 :].split()
+            if len(rest) < 20:
+                continue
+            ppid = int(rest[1])
+            starttime = int(rest[19])
+        except (OSError, ValueError):
+            continue
+
+        cmdline: list[str] = []
+        try:
+            with open(f"{pdir}/cmdline", "rb") as f:
+                raw = f.read()
+            if raw:
+                cmdline = [
+                    part.decode("utf-8", errors="replace")
+                    for part in raw.rstrip(b"\x00").split(b"\x00")
+                    if part
+                ]
+        except OSError:
+            pass
+
+        exe = ""
+        try:
+            exe = os.path.realpath(f"{pdir}/exe")
+        except OSError:
+            pass
+
+        cwd = ""
+        try:
+            cwd = os.readlink(f"{pdir}/cwd")
+        except OSError:
+            pass
+
+        tty = ""
+        for fd_name in ("0", "1", "2"):
+            try:
+                target = os.readlink(f"{pdir}/fd/{fd_name}")
+                if target.startswith("/dev/pts/") or target.startswith("/dev/tty"):
+                    tty = target
+                    break
+            except OSError:
+                continue
+
+        procs[pid] = {
+            "pid": pid,
+            "ppid": ppid,
+            "comm": comm,
+            "cmdline": cmdline,
+            "exe": exe,
+            "cwd": cwd,
+            "tty": tty,
+            "starttime": starttime,
+            "children": [],
+        }
+
+    for pid, info in procs.items():
+        ppid = info["ppid"]
+        if ppid in procs:
+            procs[ppid]["children"].append(pid)
+
+    for info in procs.values():
+        info["children"].sort(key=lambda c: (procs[c]["starttime"], c))
+
+    return procs
+
+
+def get_tmux_clients() -> tuple[dict[int, str], dict[str, str]]:
+    """Return ({client_pid: session_name}, {client_tty: session_name})."""
+    by_pid: dict[int, str] = {}
+    by_tty: dict[str, str] = {}
+    try:
+        res = subprocess.run(
+            ["tmux", "list-clients", "-F", "#{client_pid}\t#{client_tty}\t#{session_name}"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return by_pid, by_tty
+
+    if res.returncode != 0:
+        return by_pid, by_tty
+
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        pid_s, tty, sess = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if pid_s.isdigit() and sess:
+            by_pid[int(pid_s)] = sess
+        if tty and sess:
+            by_tty[tty] = sess
+    return by_pid, by_tty
+
+
+def collect_subtree_pids(root_pid: int, procs: dict[int, dict[str, Any]]) -> list[int]:
+    order: list[int] = []
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        pid = stack.pop(0)
+        if pid in seen or pid not in procs:
+            continue
+        seen.add(pid)
+        order.append(pid)
+        stack.extend(procs[pid]["children"])
+    return order
+
+
+def extract_ssh_target(argv: list[str]) -> str:
+    """Extract destination host/alias from an ssh argv."""
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            if i + 1 < len(argv):
+                return argv[i + 1]
+            break
+        if tok in SSH_FLAGS_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            # Combined short flags like -p2222 or -4
+            i += 1
+            continue
+        return tok
+    return "remote"
+
+
+def classify_window_by_pid(
+    root_pid: int,
+    fallback_cwd: str | None,
+    fg_procs: list[dict[str, Any]] | None,
+    procs: dict[int, dict[str, Any]],
+    tmux_by_pid: dict[int, str],
+    tmux_by_tty: dict[str, str],
+) -> dict[str, Any]:
+    """Inspect window process subtree to classify as tmux / ssh / shell."""
+    subtree = collect_subtree_pids(root_pid, procs)
+
+    # Also include any foreground PIDs reported by Kitty ls (in case of reparenting)
+    if fg_procs:
+        for fp in fg_procs:
+            fpid = fp.get("pid")
+            if isinstance(fpid, int) and fpid not in subtree and fpid in procs:
+                subtree.extend(collect_subtree_pids(fpid, procs))
+
+    root_info = procs.get(root_pid, {})
+    best_cwd = safe_cwd(fallback_cwd or root_info.get("cwd"))
+
+    # 1. Check for attached tmux client by PID or TTY
+    for pid in subtree:
+        if pid in tmux_by_pid:
+            return {
+                "kind": "tmux",
+                "tmux_session": tmux_by_pid[pid],
+                "cwd": best_cwd,
+            }
+    for pid in subtree:
+        tty = procs.get(pid, {}).get("tty", "")
+        if tty and tty in tmux_by_tty:
+            return {
+                "kind": "tmux",
+                "tmux_session": tmux_by_tty[tty],
+                "cwd": best_cwd,
+            }
+
+    # 2. Check if running our own kitty-tmux-attach wrapper (e.g., mid-attach)
+    for pid in subtree:
+        cmdline = procs.get(pid, {}).get("cmdline", [])
+        for idx, arg in enumerate(cmdline):
+            if os.path.basename(arg) == "kitty-tmux-attach" and idx + 1 < len(cmdline):
+                sess = cmdline[idx + 1]
+                if sess and not sess.startswith("-"):
+                    return {
+                        "kind": "tmux",
+                        "tmux_session": sess,
+                        "cwd": best_cwd,
+                    }
+
+    # 3. Check for active ssh client or kitty-prefill-cmd ssh wrapper
+    for pid in subtree:
+        info = procs.get(pid, {})
+        comm = info.get("comm", "")
+        cmdline = info.get("cmdline", [])
+        if not cmdline:
+            continue
+        base0 = os.path.basename(cmdline[0])
+        if comm == "ssh" or base0 == "ssh":
+            ssh_argv = ["ssh"] + cmdline[1:]
+            return {
+                "kind": "ssh",
+                "ssh_argv": ssh_argv,
+                "ssh_target": extract_ssh_target(ssh_argv),
+                "cwd": best_cwd,
+            }
+        for idx, arg in enumerate(cmdline):
+            if os.path.basename(arg) == "kitty-prefill-cmd" and idx + 1 < len(cmdline):
+                rest = cmdline[idx + 1 :]
+                if rest and rest[0] == "ssh":
+                    return {
+                        "kind": "ssh",
+                        "ssh_argv": rest,
+                        "ssh_target": extract_ssh_target(rest),
+                        "cwd": best_cwd,
+                    }
+
+    # Also check Kitty ls foreground_processes directly in case process exited mid-scan
+    if fg_procs:
+        for fp in fg_procs:
+            cmdline = fp.get("cmdline") or []
+            if cmdline and os.path.basename(cmdline[0]) == "ssh":
+                ssh_argv = ["ssh"] + [str(x) for x in cmdline[1:]]
+                return {
+                    "kind": "ssh",
+                    "ssh_argv": ssh_argv,
+                    "ssh_target": extract_ssh_target(ssh_argv),
+                    "cwd": safe_cwd(fp.get("cwd") or best_cwd),
+                }
+
+    # 4. Plain shell tab — prefer shell/deepest valid CWD
+    if fg_procs:
+        for fp in fg_procs:
+            if fp.get("cwd") and os.path.isdir(fp["cwd"]):
+                best_cwd = fp["cwd"]
+                break
+    return {
+        "kind": "shell",
+        "cwd": best_cwd,
+    }
+
+
+def default_tab_title(windows: list[dict[str, Any]]) -> str:
+    if not windows:
+        return "shell"
+    w0 = windows[0]
+    kind = w0.get("kind")
+    if kind == "tmux":
+        return str(w0["tmux_session"])
+    if kind == "ssh":
+        return f"ssh:{w0.get('ssh_target', 'remote')}"
+    cwd = w0.get("cwd", str(HOME))
+    if os.path.normpath(cwd) == os.path.normpath(str(HOME)):
+        return "~"
+    return os.path.basename(os.path.normpath(cwd)) or "~"
+
+
+def detect_prefilled_ssh_via_socket(
+    sock_path: str, win_id: Any, known_ssh_cmds: dict[str, list[str]]
+) -> list[str] | None:
+    """Carry over Scheme A pre-filled SSH command if user has not pressed Enter yet."""
+    if not known_ssh_cmds or not isinstance(win_id, int):
+        return None
+    try:
+        res = subprocess.run(
+            [KITTEN_BIN, "@", "--to", f"unix:{sock_path}", "get-text", "--match", f"id:{win_id}", "--extent=screen"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0 or not res.stdout:
+        return None
+    lines = [ln.rstrip() for ln in res.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    tail = "\n".join(lines[-3:])
+    for cmd_str, argv in known_ssh_cmds.items():
+        if cmd_str and cmd_str in tail:
+            return list(argv)
+    return None
+
+
+def load_previous_ssh_cmds(json_file: Path) -> dict[str, list[str]]:
+    """Load previously saved SSH commands from last.json for Scheme A prefill carryover."""
+    cmds: dict[str, list[str]] = {}
+    if not json_file.is_file():
+        return cmds
+    try:
+        data = json.loads(json_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return cmds
+    for ow in data.get("os_windows", []):
+        for tab in ow.get("tabs", []):
+            for win in tab.get("windows", []):
+                if win.get("kind") == "ssh":
+                    argv = [str(x) for x in (win.get("ssh_argv") or []) if x]
+                    if argv:
+                        cmd_str = " ".join(format_launch_arg(a) for a in argv)
+                        cmds[cmd_str] = argv
+    return cmds
+
+
+def discover_socket_instances(
+    procs: dict[int, dict[str, Any]],
+    tmux_by_pid: dict[int, str],
+    tmux_by_tty: dict[str, str],
+    prev_ssh_cmds: dict[str, list[str]] | None = None,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """Query all responsive Kitty UNIX sockets under XDG_RUNTIME_DIR/kitty-*."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    my_uid = os.getuid()
+    sock_candidates: list[tuple[int, int, str]] = []
+
+    if os.path.isdir(runtime_dir):
+        for entry in os.scandir(runtime_dir):
+            if not entry.name.startswith("kitty-"):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if st.st_uid != my_uid or not stat.S_ISSOCK(st.st_mode):
+                continue
+            suffix = entry.name.rsplit("-", 1)[-1]
+            kpid = int(suffix) if suffix.isdigit() else 0
+            start = procs.get(kpid, {}).get("starttime", 0)
+            sock_candidates.append((start, kpid, entry.path))
+
+    sock_candidates.sort()
+    os_windows: list[dict[str, Any]] = []
+    covered_kitty_pids: set[int] = set()
+
+    for _, kpid, sock_path in sock_candidates:
+        try:
+            res = subprocess.run(
+                [KITTEN_BIN, "@", "--to", f"unix:{sock_path}", "ls"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode != 0 or not res.stdout.strip():
+            continue
+        try:
+            ls_data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ls_data, list):
+            continue
+
+        if kpid:
+            covered_kitty_pids.add(kpid)
+
+        for ow in ls_data:
+            tabs_out: list[dict[str, Any]] = []
+            focused_tab_idx = 0
+            for t_idx, tab in enumerate(ow.get("tabs", [])):
+                if tab.get("is_focused") or tab.get("is_active"):
+                    focused_tab_idx = t_idx
+                wins_out: list[dict[str, Any]] = []
+                for win in tab.get("windows", []):
+                    wpid = win.get("pid")
+                    if isinstance(wpid, int) and wpid in procs:
+                        # Mark parent Kitty PID as covered even if socket filename lacked PID
+                        ppid = procs[wpid]["ppid"]
+                        if ppid in procs:
+                            covered_kitty_pids.add(ppid)
+                    classified = classify_window_by_pid(
+                        root_pid=wpid if isinstance(wpid, int) else -1,
+                        fallback_cwd=win.get("cwd"),
+                        fg_procs=win.get("foreground_processes"),
+                        procs=procs,
+                        tmux_by_pid=tmux_by_pid,
+                        tmux_by_tty=tmux_by_tty,
+                    )
+                    if classified["kind"] == "shell" and prev_ssh_cmds:
+                        carry = detect_prefilled_ssh_via_socket(sock_path, win.get("id"), prev_ssh_cmds)
+                        if carry:
+                            classified = {
+                                "kind": "ssh",
+                                "ssh_argv": carry,
+                                "ssh_target": extract_ssh_target(carry),
+                                "cwd": classified["cwd"],
+                                "carryover": True,
+                            }
+                    classified["is_focused"] = bool(win.get("is_focused") or win.get("is_active"))
+                    wins_out.append(classified)
+
+                if not wins_out:
+                    continue
+
+                raw_title = sanitize_single_line(str(tab.get("title") or ""))
+                # If title is empty, fall back to clean computed title
+                title = raw_title or default_tab_title(wins_out)
+                layout = sanitize_single_line(str(tab.get("layout") or ""))
+                tabs_out.append(
+                    {
+                        "title": title,
+                        "layout": layout,
+                        "cwd": wins_out[0]["cwd"],
+                        "windows": wins_out,
+                    }
+                )
+
+            if tabs_out:
+                os_windows.append(
+                    {
+                        "source": "socket",
+                        "kitty_pid": kpid,
+                        "focused_tab_index": focused_tab_idx,
+                        "tabs": tabs_out,
+                    }
+                )
+
+    return os_windows, covered_kitty_pids
+
+
+def is_kitty_main_process(info: dict[str, Any]) -> bool:
+    exe = info.get("exe", "")
+    if os.path.basename(exe) != "kitty":
+        return False
+    # Exclude transient `+runpy` / `+kitten` / `--version` helper invocations
+    cmdline = info.get("cmdline", [])
+    for arg in cmdline[1:]:
+        if arg.startswith("+") or arg in ("--version", "-v", "--help", "-h"):
+            return False
+    return True
+
+
+def is_internal_kitty_helper(info: dict[str, Any]) -> bool:
+    cmdline = info.get("cmdline", [])
+    if not cmdline:
+        return False
+    base0 = os.path.basename(cmdline[0])
+    if base0 == "kitten" and len(cmdline) >= 2 and cmdline[1] in INTERNAL_KITTEN_ARGS:
+        return True
+    return False
+
+
+def discover_proc_fallback_instances(
+    procs: dict[int, dict[str, Any]],
+    covered_kitty_pids: set[int],
+    tmux_by_pid: dict[int, str],
+    tmux_by_tty: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Discover Kitty instances without active sockets via /proc process tree."""
+    kitty_pids = [
+        pid
+        for pid, info in procs.items()
+        if pid not in covered_kitty_pids and is_kitty_main_process(info)
+    ]
+    kitty_pids.sort(key=lambda p: (procs[p]["starttime"], p))
+
+    os_windows: list[dict[str, Any]] = []
+    for kpid in kitty_pids:
+        tabs_out: list[dict[str, Any]] = []
+        for cpid in procs[kpid]["children"]:
+            cinfo = procs[cpid]
+            if is_internal_kitty_helper(cinfo):
+                continue
+            # Require interactive PTY or known wrapper/shell so background helpers aren't saved as tabs
+            ccomm = cinfo.get("comm", "")
+            ccmd0 = os.path.basename(cinfo["cmdline"][0]) if cinfo["cmdline"] else ""
+            if (
+                not cinfo.get("tty")
+                and ccomm not in SHELL_COMMS
+                and ccmd0 not in ("kitty-tmux-attach", "kitty-prefill-cmd", "tmux", "ssh")
+            ):
+                continue
+
+            classified = classify_window_by_pid(
+                root_pid=cpid,
+                fallback_cwd=cinfo.get("cwd"),
+                fg_procs=None,
+                procs=procs,
+                tmux_by_pid=tmux_by_pid,
+                tmux_by_tty=tmux_by_tty,
+            )
+            classified["is_focused"] = False
+            wins = [classified]
+            tabs_out.append(
+                {
+                    "title": default_tab_title(wins),
+                    "layout": "",
+                    "cwd": classified["cwd"],
+                    "windows": wins,
+                }
+            )
+
+        if tabs_out:
+            os_windows.append(
+                {
+                    "source": "proc-fallback",
+                    "kitty_pid": kpid,
+                    "focused_tab_index": 0,
+                    "tabs": tabs_out,
+                }
+            )
+
+    return os_windows
+
+
+def render_kitty_session(snapshot: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f"# Generated by kitty-session-save at {snapshot['saved_at']}",
+        f"# Mode: {snapshot['mode']} | OS windows: {snapshot['summary']['os_windows']} | "
+        f"Tabs: {snapshot['summary']['tabs']} | Tmux: {snapshot['summary']['tmux_tabs']} | "
+        f"SSH(prefill): {snapshot['summary']['ssh_tabs']} | Shell: {snapshot['summary']['shell_tabs']}",
+        "",
+    ]
+
+    for ow_idx, ow in enumerate(snapshot["os_windows"]):
+        if ow_idx > 0:
+            lines.append("new_os_window")
+            lines.append("")
+        lines.append(f"# --- OS Window {ow_idx + 1} (source={ow['source']}, pid={ow['kitty_pid']}) ---")
+
+        for tab in ow["tabs"]:
+            title = sanitize_single_line(tab.get("title", ""))
+            if title:
+                lines.append(f"new_tab {title}")
+            else:
+                lines.append("new_tab")
+
+            layout = sanitize_single_line(tab.get("layout", ""))
+            if layout:
+                lines.append(f"layout {layout}")
+
+            tab_cwd = safe_cwd(tab.get("cwd"))
+            # Kitty session `cd` takes raw unquoted path text (verified on kitty 0.49.2)
+            lines.append(f"cd {tab_cwd}")
+
+            windows = tab.get("windows", [])
+            for w in windows:
+                w_cwd = safe_cwd(w.get("cwd") or tab_cwd)
+                cwd_opt = ""
+                if w_cwd != tab_cwd:
+                    cwd_opt = f" --cwd={format_launch_arg(w_cwd)}"
+
+                kind = w.get("kind")
+                if kind == "tmux":
+                    sess = str(w["tmux_session"])
+                    lines.append(
+                        f"launch{cwd_opt} {format_launch_arg(TMUX_ATTACH_BIN)} {format_launch_arg(sess)}"
+                    )
+                elif kind == "ssh":
+                    ssh_argv = [str(a) for a in (w.get("ssh_argv") or ["ssh"])]
+                    rendered_args = " ".join(format_launch_arg(a) for a in ssh_argv)
+                    lines.append(
+                        f"launch{cwd_opt} {format_launch_arg(PREFILL_CMD_BIN)} {rendered_args}"
+                    )
+                else:
+                    if cwd_opt:
+                        lines.append(f"launch{cwd_opt}")
+                    else:
+                        lines.append("launch")
+
+                if len(windows) > 1 and w.get("is_focused"):
+                    lines.append("focus")
+
+            lines.append("")
+
+        focus_idx = ow.get("focused_tab_index", 0)
+        if isinstance(focus_idx, int) and 0 <= focus_idx < len(ow["tabs"]):
+            lines.append(f"focus_tab {focus_idx}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def atomic_write_0600(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def prune_backups(backup_dir: Path, keep: int) -> None:
+    if not backup_dir.is_dir():
+        return
+    for ext in (".kitty-session", ".json"):
+        files = sorted(backup_dir.glob(f"kitty_session_*{ext}"))
+        if len(files) > keep:
+            for old in files[: len(files) - keep]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+
+
+def armed_stamp_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return Path(runtime_dir) / "kitty-session-armed"
+
+
+def touch_armed_stamp(path: Path, source: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"{dt.datetime.now().astimezone().isoformat(timespec='seconds')} {source}\n")
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Save live Kitty OS windows, tabs, SSH prefills, and exact Tmux attachments."
+    )
+    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress stdout/stderr messages")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Print detailed status messages")
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="Automatic/hook invocation: respect per-boot tmpfs armed guard before overwriting",
+    )
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow overwriting non-empty snapshot when 0 Kitty tabs are detected",
+    )
+    parser.add_argument(
+        "--force-proc",
+        action="store_true",
+        help="Force /proc fallback discovery even when Kitty remote sockets exist",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help=f"Output directory (default: {DEFAULT_OUT_DIR})",
+    )
+    args = parser.parse_args()
+
+    out_dir: Path = args.output_dir
+    session_file = out_dir / "last.kitty-session"
+    json_file = out_dir / "last.json"
+    stamp_file = armed_stamp_path()
+
+    # Per-boot tmpfs armed guard: prevent 15-min automatic hooks from clobbering
+    # the pre-reboot Kitty workbench snapshot before the user restores or saves manually.
+    if args.auto and session_file.is_file() and session_file.stat().st_size > 0 and not stamp_file.exists():
+        if not args.quiet:
+            print(
+                f"[kitty-session-save] Guard active ({stamp_file} absent in this boot): "
+                f"skipping --auto overwrite to preserve {session_file} "
+                f"(run `kitty-tmux-restore` or manual `kitty-session-save` to arm).",
+                file=sys.stderr,
+            )
+        return 0
+
+    procs = read_proc_table()
+    tmux_by_pid, tmux_by_tty = get_tmux_clients()
+    prev_ssh_cmds = load_previous_ssh_cmds(json_file)
+
+    socket_windows: list[dict[str, Any]] = []
+    covered_pids: set[int] = set()
+    if not args.force_proc:
+        socket_windows, covered_pids = discover_socket_instances(
+            procs, tmux_by_pid, tmux_by_tty, prev_ssh_cmds=prev_ssh_cmds
+        )
+
+    proc_windows = discover_proc_fallback_instances(procs, covered_pids, tmux_by_pid, tmux_by_tty)
+    all_windows = socket_windows + proc_windows
+
+    total_tabs = sum(len(ow["tabs"]) for ow in all_windows)
+    tmux_tabs = sum(
+        1 for ow in all_windows for t in ow["tabs"] for w in t["windows"] if w["kind"] == "tmux"
+    )
+    ssh_tabs = sum(
+        1 for ow in all_windows for t in ow["tabs"] for w in t["windows"] if w["kind"] == "ssh"
+    )
+    shell_tabs = sum(
+        1 for ow in all_windows for t in ow["tabs"] for w in t["windows"] if w["kind"] == "shell"
+    )
+
+    if total_tabs == 0 and not args.allow_empty and session_file.is_file() and session_file.stat().st_size > 0:
+        if not args.quiet:
+            print(
+                f"[kitty-session-save] 0 live Kitty tabs detected; preserving existing {session_file} "
+                f"(pass --allow-empty to override).",
+                file=sys.stderr,
+            )
+        return 0
+
+    if socket_windows and proc_windows:
+        mode = "mixed(socket+proc)"
+    elif socket_windows:
+        mode = "socket"
+    else:
+        mode = "proc-fallback"
+
+    now = dt.datetime.now().astimezone()
+    snapshot: dict[str, Any] = {
+        "schema_version": 1,
+        "saved_at": now.isoformat(timespec="seconds"),
+        "mode": mode,
+        "summary": {
+            "os_windows": len(all_windows),
+            "tabs": total_tabs,
+            "tmux_tabs": tmux_tabs,
+            "ssh_tabs": ssh_tabs,
+            "shell_tabs": shell_tabs,
+        },
+        "os_windows": all_windows,
+    }
+
+    session_text = render_kitty_session(snapshot)
+    json_text = json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n"
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o700)
+    backup_dir = out_dir / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(backup_dir, 0o700)
+
+    stamp = now.strftime("%Y%m%dT%H%M%S")
+    atomic_write_0600(session_file, session_text)
+    atomic_write_0600(json_file, json_text)
+    atomic_write_0600(backup_dir / f"kitty_session_{stamp}.kitty-session", session_text)
+    atomic_write_0600(backup_dir / f"kitty_session_{stamp}.json", json_text)
+    prune_backups(backup_dir, BACKUPS_TO_KEEP)
+
+    # Manual save arms automatic saves for the rest of this boot (tmpfs stamp clears on reboot)
+    if not args.auto:
+        touch_armed_stamp(stamp_file, "manual-save")
+
+    if not args.quiet:
+        tmux_names = [
+            w["tmux_session"]
+            for ow in all_windows
+            for t in ow["tabs"]
+            for w in t["windows"]
+            if w["kind"] == "tmux"
+        ]
+        ssh_targets = [
+            w["ssh_target"]
+            for ow in all_windows
+            for t in ow["tabs"]
+            for w in t["windows"]
+            if w["kind"] == "ssh"
+        ]
+        armed_note = f"; armed={stamp_file}" if not args.auto else "; auto=armed"
+        print(
+            f"[kitty-session-save] Saved {len(all_windows)} OS window(s), {total_tabs} tab(s) "
+            f"[mode={mode}; tmux={tmux_tabs} ({','.join(tmux_names) or 'none'}); "
+            f"ssh-prefill={ssh_tabs} ({','.join(ssh_targets) or 'none'}); shell={shell_tabs}{armed_note}] "
+            f"-> {session_file}"
+        )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

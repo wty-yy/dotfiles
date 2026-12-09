@@ -1,5 +1,6 @@
 ## CHANGELOG
 
+- 2026.12.9: 更新 [scripts/kitty](./scripts/kitty/) 与 [.tmux/.tmux.conf.local](./.tmux/.tmux.conf.local)，新增 Kitty + Tmux 方案 A 会话持久化（`scripts/kitty/bin/` 7 个可移植脚本、`install.sh` 新增 `session` 步骤与卸载清理、`kitty.conf` 启用本地 socket 远程控制与 `Ctrl+Shift+Alt+S` 快捷键、支持精确恢复 Kitty 多窗口/标签/SSH 预填/tmux 挂载与 AI 对话 UUID 预填，及基于 `tmpfs` 的开机级防误覆盖保护），并同步更新中英文 README
 - 2026.12.8: 更新 [scripts/tinyimg/tinyimg.py](./scripts/tinyimg/tinyimg.py)，默认改为本机离线感知压缩（`balanced`/`high`/`small` 预设，JPEG 自适应 SSIM + MozJPEG、PNG `libimagequant` + `oxipng`、WebP/AVIF/JXL 本地编码、防变大跳过、保留原文件权限与 ICC 色彩配置，并自动复用 `~/.local/share/tinyimg/venv` 独立环境），保留 `--online` 回退 TinyPNG API，新增 [scripts/tinyimg/requirements.txt](./scripts/tinyimg/requirements.txt) 并同步更新 [scripts/README.md](./scripts/README.md)
 - 2026.12.8: 更新 [scripts/auto_remote_config](./scripts/auto_remote_config/)，新增 `tigervnc-damage-polling.patch`（`UseDamage` 开关）并在启动脚本中默认启用 `-UseDamage 0` 轮询抓屏以规避 XCB 断言断连，同步完善带 VNC 认证的测试与中英文文档；同步 [.tmux/.tmux.conf.local](./.tmux/.tmux.conf.local) 启用 `tmux-yank`、更新 [vimrc](./vimrc) `;y` 为 `tmux load-buffer -w -`，为 [scripts/reencode_videos.py](./scripts/reencode_videos.py) 补充 `-o` 输出扩展名简写，并补全 [scripts/README.md](./scripts/README.md) 索引
 - 2026.12.1: 更新 [scripts/reencode_videos.py](./scripts/reencode_videos.py)，默认改为 HEVC 10-bit GPU/CPU 自动检测高效压缩（支持 `hevc_nvenc` / `libx265` 自动回退、`hvc1` + `faststart` 及自动旋正）并修复相关问题

@@ -1,0 +1,406 @@
+#!/usr/bin/python3
+"""User CLI for inspecting, saving, pre-filling, and resuming tmux AI panes.
+
+Examples:
+  tmux-ai-resume --list
+  tmux-ai-resume --save
+  tmux-ai-resume --prefill [--session host | --target host:1.1]
+  tmux-ai-resume --run --session host [--delay 1.5]
+  tmux-ai-resume --run --target host:1.1
+  tmux-ai-resume --run --all --delay 1.5
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+BIN_DIR = Path(__file__).resolve().parent
+SAVE_SCRIPT = BIN_DIR / "tmux-ai-save"
+RESTORE_SCRIPT = BIN_DIR / "tmux-ai-restore"
+LATEST_FILENAME = "ai_sessions_latest.json"
+IDLE_SHELLS = {"zsh", "bash", "fish", "sh", "dash"}
+AI_COMMANDS = {"agy", "codex", "claude"}
+UUID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+UNICODE_PROMPT_DELIMS = ("\ue0b0", "❯", "➜", "λ")
+ASCII_PROMPT_DELIM_RE = re.compile(r"[$%#](?=\s|$)")
+
+
+def run_cmd(args: list[str], timeout: float = 5.0) -> tuple[int, str]:
+    proc = subprocess.run(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return proc.returncode, proc.stdout
+
+
+def get_resurrect_dir() -> Path:
+    rc, opt = run_cmd(["tmux", "show-option", "-gqv", "@resurrect-dir"])
+    opt = opt.strip() if rc == 0 else ""
+    home = str(Path.home())
+    if opt:
+        return Path(opt.replace("$HOME", home).replace("~", home))
+    legacy = Path.home() / ".tmux" / "resurrect"
+    if legacy.is_dir():
+        return legacy
+    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(xdg) / "tmux" / "resurrect"
+
+
+def load_snapshot(path: Path) -> tuple[str, list[dict[str, Any]]]:
+    if not path.is_file():
+        return "", []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return str(data.get("saved_at", "")), list(data.get("panes", []))
+
+
+def get_live_panes() -> dict[str, dict[str, Any]]:
+    fmt = "\t".join([
+        "#{session_name}:#{window_index}.#{pane_index}",
+        "#{pane_pid}",
+        "#{pane_current_command}",
+        "#{pane_dead}",
+        "#{pane_in_mode}",
+        "#{cursor_x}",
+        "#{cursor_y}",
+        "#{pane_width}",
+    ])
+    rc, out = run_cmd(["tmux", "list-panes", "-a", "-F", fmt])
+    if rc != 0:
+        return {}
+    res: dict[str, dict[str, Any]] = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 8:
+            continue
+        target, pid_s, cmd, dead_s, mode_s, cx_s, cy_s, pw_s = parts[:8]
+        try:
+            res[target] = {
+                "target": target,
+                "pane_pid": int(pid_s),
+                "cmd": cmd,
+                "dead": dead_s == "1",
+                "in_mode": mode_s == "1",
+                "cursor_x": int(cx_s),
+                "cursor_y": int(cy_s),
+                "pane_width": int(pw_s),
+            }
+        except ValueError:
+            continue
+    return res
+
+
+def get_ppid_map() -> tuple[dict[int, list[int]], dict[int, str]]:
+    rc, out = run_cmd(["ps", "-eo", "pid=,ppid=,comm="])
+    if rc != 0:
+        return {}, {}
+    children: dict[int, list[int]] = {}
+    comms: dict[int, str] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+        comms[pid] = parts[2]
+    return children, comms
+
+
+def has_ai_descendant(pane_pid: int, children: dict[int, list[int]], comms: dict[int, str]) -> bool:
+    stack = [pane_pid]
+    seen = {pane_pid}
+    while stack:
+        cur = stack.pop()
+        for ch in children.get(cur, []):
+            if ch not in seen:
+                seen.add(ch)
+                if comms.get(ch) in AI_COMMANDS:
+                    return True
+                stack.append(ch)
+    return False
+
+
+def display_width(text: str) -> int:
+    cols = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        cols += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return cols
+
+
+def slice_by_display_cols(text: str, max_cols: int) -> str:
+    if max_cols <= 0:
+        return ""
+    cols = 0
+    out: list[str] = []
+    for ch in text:
+        if unicodedata.combining(ch):
+            w = 0
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            w = 2
+        else:
+            w = 1
+        if cols + w > max_cols:
+            break
+        out.append(ch)
+        cols += w
+    return "".join(out)
+
+
+def find_prompt_delim(text: str) -> int:
+    pos = max((text.rfind(d) for d in UNICODE_PROMPT_DELIMS), default=-1)
+    if pos >= 0:
+        return pos
+    m = ASCII_PROMPT_DELIM_RE.search(text)
+    return m.start() if m else -1
+
+
+def extract_active_prompt_input(pane: dict[str, Any]) -> tuple[bool, bool, str]:
+    cy = pane["cursor_y"]
+    cx = pane["cursor_x"]
+    pw = pane.get("pane_width", 0)
+    start = max(0, cy - 3)
+    rc, captured = run_cmd([
+        "tmux", "capture-pane", "-p", "-t", f"={pane['target']}", "-S", str(start), "-E", str(cy)
+    ])
+    if rc != 0:
+        return False, False, ""
+
+    lines = captured.splitlines()
+    idx = cy - start
+    if not lines or idx < 0 or idx >= len(lines):
+        return True, False, ""
+
+    cur_prefix = slice_by_display_cols(lines[idx], cx)
+    delim = find_prompt_delim(cur_prefix)
+    if delim >= 0:
+        return True, True, cur_prefix[delim + 1:].strip()
+
+    may_be_wrapped = bool(cur_prefix.strip()) or (
+        cx == 0 and idx > 0 and pw > 0 and display_width(lines[idx - 1]) >= pw - 1
+    )
+    if may_be_wrapped and pw > 0:
+        for k in range(idx - 1, -1, -1):
+            row_w = display_width(lines[k])
+            if row_w < pw - 1:
+                break
+            d = find_prompt_delim(lines[k])
+            if d >= 0:
+                buf = lines[k][d + 1:]
+                if row_w < pw:
+                    buf += " "
+                for m_idx in range(k + 1, idx):
+                    buf += lines[m_idx]
+                    if display_width(lines[m_idx]) < pw:
+                        buf += " "
+                buf += cur_prefix
+                return True, True, buf.strip()
+
+    return True, False, cur_prefix.strip()
+
+
+def check_prompt_state(pane: dict[str, Any], resume_cmd: str) -> str:
+    capture_ok, found_prompt, typed = extract_active_prompt_input(pane)
+    if not capture_ok:
+        return "user-input"
+    norm_typed = re.sub(r"\s+", " ", typed.strip())
+    if not found_prompt:
+        return "user-input" if norm_typed else "empty"
+    if not norm_typed:
+        return "empty"
+    norm_cmd = re.sub(r"\s+", " ", (resume_cmd or "").strip())
+    if norm_cmd:
+        if " " not in norm_cmd and not UUID_RE.search(norm_cmd):
+            return "prefilled" if norm_typed == norm_cmd else "user-input"
+        if norm_typed.lower() == norm_cmd.lower():
+            return "prefilled"
+    return "user-input"
+
+
+def pane_live_status(
+    rec: dict[str, Any],
+    live_panes: dict[str, dict[str, Any]],
+    children: dict[int, list[int]],
+    comms: dict[int, str],
+) -> str:
+    pane = live_panes.get(rec["target"])
+    if pane is None:
+        return "missing"
+    if pane["cmd"] in AI_COMMANDS or has_ai_descendant(pane["pane_pid"], children, comms):
+        return "running"
+    if pane["dead"]:
+        return "dead"
+    if pane["cmd"] in IDLE_SHELLS and not children.get(pane["pane_pid"]):
+        pstate = check_prompt_state(pane, rec.get("resume_cmd", ""))
+        if pstate == "prefilled":
+            return "prefilled"
+        if pstate == "empty":
+            return "idle-shell"
+        return "idle-shell(typed)"
+    return f"busy({pane['cmd']})"
+
+
+def shorten_path(p: str) -> str:
+    home = str(Path.home())
+    if p == home:
+        return "~"
+    if p.startswith(home + "/"):
+        return "~/" + p[len(home) + 1:]
+    return p
+
+
+def cmd_list(snap_path: Path, session_filter: str | None, target_filter: str | None) -> int:
+    saved_at, records = load_snapshot(snap_path)
+    if not records:
+        print(f"No saved AI panes found in {snap_path}. Run `tmux-ai-resume --save` first.")
+        return 0
+    if session_filter:
+        records = [r for r in records if r.get("session") == session_filter]
+    if target_filter:
+        records = [r for r in records if r.get("target") == target_filter]
+
+    live_panes = get_live_panes()
+    children, comms = get_ppid_map()
+
+    counts: dict[str, int] = {}
+    grouped: dict[str, list[tuple[dict[str, Any], str]]] = {}
+    for rec in records:
+        st = pane_live_status(rec, live_panes, children, comms)
+        counts[st] = counts.get(st, 0) + 1
+        grouped.setdefault(rec["session"], []).append((rec, st))
+
+    status_summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    print(f"Saved AI Panes ({len(records)})  snapshot={saved_at}  [{status_summary}]")
+    print(f"File: {snap_path}")
+
+    for sess in sorted(grouped.keys()):
+        print(f"\n[{sess}] ({len(grouped[sess])} panes)")
+        print(f"  {'TARGET':<10} {'WIN':<13} {'TOOL':<6} {'STATUS':<16} {'UUID':<10} {'CWD'}")
+        print(f"  {'-'*10} {'-'*13} {'-'*6} {'-'*16} {'-'*10} {'-'*32}")
+        for rec, st in grouped[sess]:
+            cid = rec.get("conversation_id")
+            short_id = cid[:8] if cid else "(blank)"
+            win = (rec.get("window_name") or "")[:13]
+            cwd = shorten_path(rec.get("cwd") or "")
+            print(f"  {rec['target']:<10} {win:<13} {rec['tool']:<6} {st:<16} {short_id:<10} {cwd}")
+    return 0
+
+
+def cmd_run(
+    snap_path: Path,
+    session_filter: str | None,
+    target_filter: str | None,
+    run_all: bool,
+    delay: float,
+    dry_run: bool,
+) -> int:
+    if not (session_filter or target_filter or run_all):
+        print("Error: --run requires --session <name>, --target <s:w.p>, or --all", file=sys.stderr)
+        return 2
+
+    _, records = load_snapshot(snap_path)
+    if session_filter:
+        records = [r for r in records if r.get("session") == session_filter]
+    if target_filter:
+        records = [r for r in records if r.get("target") == target_filter]
+    if not records:
+        print("No matching saved AI panes.")
+        return 0
+
+    live_panes = get_live_panes()
+    children, comms = get_ppid_map()
+
+    launched = 0
+    skipped = 0
+    for rec in records:
+        target = rec["target"]
+        resume_cmd = rec.get("resume_cmd", "").strip()
+        st = pane_live_status(rec, live_panes, children, comms)
+
+        if st == "prefilled":
+            action = "enter-prefilled"
+        elif st == "idle-shell":
+            action = "send-and-enter"
+        else:
+            print(f"  skip   {target:<10} ({st})")
+            skipped += 1
+            continue
+
+        if launched > 0 and delay > 0 and not dry_run:
+            time.sleep(delay)
+
+        prefix = "[dry-run] " if dry_run else ""
+        print(f"  {prefix}launch {target:<10} [{action}] {resume_cmd}")
+        if not dry_run:
+            if action == "send-and-enter":
+                run_cmd(["tmux", "send-keys", "-t", f"={target}", "-l", "--", resume_cmd])
+                time.sleep(0.15)
+            run_cmd(["tmux", "send-keys", "-t", f"={target}", "Enter"])
+        launched += 1
+
+    print(f"tmux-ai-resume --run: launched={launched}, skipped={skipped}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Inspect, save, prefill, or resume tmux AI panes.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--list", "-l", action="store_true", help="List saved AI panes & live status (default)")
+    group.add_argument("--prefill", action="store_true", help="Pre-fill idle panes without pressing Enter (Scheme A)")
+    group.add_argument("--run", action="store_true", help="Actively launch saved resume commands (sends Enter)")
+    group.add_argument("--save", action="store_true", help="Trigger tmux-ai-save now")
+
+    parser.add_argument("--session", "-s", default=None, help="Filter by tmux session name")
+    parser.add_argument("--target", "-t", default=None, help="Filter by tmux target (session:win.pane)")
+    parser.add_argument("--all", action="store_true", help="With --run, launch across all sessions")
+    parser.add_argument("--delay", type=float, default=1.5, help="Stagger delay in seconds for --run (default: 1.5)")
+    parser.add_argument("--wait-sec", type=float, default=1.0, help="Wait timeout for --prefill (default: 1.0)")
+    parser.add_argument("--dry-run", action="store_true", help="Preview without modifying panes")
+    parser.add_argument("--file", type=Path, default=None, help="Override snapshot JSON path")
+    args = parser.parse_args()
+
+    snap_path = args.file or (get_resurrect_dir() / LATEST_FILENAME)
+
+    if args.save:
+        cmd = [str(SAVE_SCRIPT), "--verbose"]
+        if args.dry_run:
+            cmd.append("--dry-run")
+        return subprocess.call(cmd)
+
+    if args.prefill:
+        cmd = [str(RESTORE_SCRIPT), "--verbose", "--file", str(snap_path), "--wait-sec", str(args.wait_sec), "--no-notify"]
+        if args.session:
+            cmd.extend(["--session", args.session])
+        if args.target:
+            cmd.extend(["--target", args.target])
+        if args.dry_run:
+            cmd.append("--dry-run")
+        return subprocess.call(cmd)
+
+    if args.run:
+        return cmd_run(snap_path, args.session, args.target, args.all, args.delay, args.dry_run)
+
+    return cmd_list(snap_path, args.session, args.target)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

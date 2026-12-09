@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Launch an interactive shell with a pre-filled command ready on the prompt
+# (Scheme A safe restore: does NOT press Enter automatically).
+set -uo pipefail
+
+CMD_STR=""
+if [[ "${1:-}" == "--cmd" ]]; then
+    shift
+    CMD_STR="${1:-}"
+else
+    # Build human-readable shell-safe command string without ugly escaping on simple tokens
+    parts=()
+    for arg in "$@"; do
+        if [[ "$arg" =~ ^[A-Za-z0-9_./:@%+=,-]+$ ]]; then
+            parts+=("$arg")
+        else
+            parts+=("$(printf '%q' "$arg")")
+        fi
+    done
+    CMD_STR="${parts[*]}"
+fi
+
+TARGET_SHELL="${SHELL:-/usr/bin/zsh}"
+if [[ ! -x "$TARGET_SHELL" ]]; then
+    TARGET_SHELL="/usr/bin/zsh"
+fi
+if [[ ! -x "$TARGET_SHELL" ]]; then
+    TARGET_SHELL="/bin/bash"
+fi
+
+if [[ -z "$CMD_STR" ]]; then
+    exec "$TARGET_SHELL" -i
+fi
+
+SHELL_BASE="$(basename "$TARGET_SHELL")"
+
+if [[ "$SHELL_BASE" == "zsh" ]]; then
+    RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+    TMP_ZDOTDIR="$(mktemp -d "${RUNTIME_DIR}/kitty-prefill.XXXXXX")"
+    chmod 700 "$TMP_ZDOTDIR"
+
+    if [[ -n "${ZDOTDIR+x}" ]]; then
+        export _KITTY_ORIG_ZDOTDIR_SET=1
+        export _KITTY_ORIG_ZDOTDIR="$ZDOTDIR"
+    else
+        export _KITTY_ORIG_ZDOTDIR_SET=0
+        unset _KITTY_ORIG_ZDOTDIR
+    fi
+    export _KITTY_PREFILL_DIR="$TMP_ZDOTDIR"
+    export _KITTY_PREFILL_CMD="$CMD_STR"
+
+    cat >"${TMP_ZDOTDIR}/.zshenv" <<'EOF'
+_orig_zdot="${_KITTY_ORIG_ZDOTDIR:-$HOME}"
+[[ -r "${_orig_zdot}/.zshenv" ]] && source "${_orig_zdot}/.zshenv"
+unset _orig_zdot
+EOF
+
+    cat >"${TMP_ZDOTDIR}/.zprofile" <<'EOF'
+_orig_zdot="${_KITTY_ORIG_ZDOTDIR:-$HOME}"
+[[ -r "${_orig_zdot}/.zprofile" ]] && source "${_orig_zdot}/.zprofile"
+unset _orig_zdot
+EOF
+
+    cat >"${TMP_ZDOTDIR}/.zshrc" <<'EOF'
+_orig_zdot="${_KITTY_ORIG_ZDOTDIR:-$HOME}"
+_prefill_dir="${_KITTY_PREFILL_DIR:-}"
+_prefill_cmd="${_KITTY_PREFILL_CMD:-}"
+
+if [[ "${_KITTY_ORIG_ZDOTDIR_SET:-0}" == "1" ]]; then
+    export ZDOTDIR="${_KITTY_ORIG_ZDOTDIR}"
+else
+    unset ZDOTDIR
+fi
+unset _KITTY_ORIG_ZDOTDIR_SET _KITTY_ORIG_ZDOTDIR _KITTY_PREFILL_DIR _KITTY_PREFILL_CMD
+
+if [[ -n "$_prefill_dir" && -d "$_prefill_dir" ]]; then
+    rm -rf -- "$_prefill_dir" 2>/dev/null || true
+fi
+
+[[ -r "${_orig_zdot}/.zshrc" ]] && source "${_orig_zdot}/.zshrc"
+
+if [[ -n "$_prefill_cmd" ]]; then
+    print -rz -- "$_prefill_cmd"
+fi
+unset _orig_zdot _prefill_dir _prefill_cmd
+EOF
+
+    cat >"${TMP_ZDOTDIR}/.zlogin" <<'EOF'
+_orig_zdot="${_KITTY_ORIG_ZDOTDIR:-$HOME}"
+[[ -r "${_orig_zdot}/.zlogin" ]] && source "${_orig_zdot}/.zlogin"
+unset _orig_zdot
+EOF
+
+    export ZDOTDIR="$TMP_ZDOTDIR"
+    exec "$TARGET_SHELL" -i
+fi
+
+printf '# [kitty-restore] Pre-filled command (not auto-executed): %s\n' "$CMD_STR"
+exec "$TARGET_SHELL" -i

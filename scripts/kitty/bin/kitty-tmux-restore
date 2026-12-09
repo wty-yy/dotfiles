@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Restore saved Kitty OS windows, tabs, SSH prefills, and Tmux Scheme A sessions.
+# Pre-warms tmux-resurrect / tmux-continuum single-flight before launching Kitty
+# so every tmux tab attaches cleanly on first try, and arms per-boot tmpfs auto-save.
+set -uo pipefail
+
+DATA_DIR="${HOME}/.local/share/kitty"
+SESSION_FILE="${DATA_DIR}/last.kitty-session"
+JSON_FILE="${DATA_DIR}/last.json"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+ARMED_STAMP="${RUNTIME_DIR}/kitty-session-armed"
+KITTY_BIN="${HOME}/.local/bin/kitty"
+[[ -x "$KITTY_BIN" ]] || KITTY_BIN="${HOME}/.local/kitty.app/bin/kitty"
+[[ -x "$KITTY_BIN" ]] || KITTY_BIN="$(command -v kitty 2>/dev/null || echo "${HOME}/.local/kitty.app/bin/kitty")"
+TMUX_ATTACH_BIN="${HOME}/.local/bin/kitty-tmux-attach"
+
+MODE="run"
+DETACH=1
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -l|--list)
+            MODE="list"
+            shift
+            ;;
+        -n|--dry-run)
+            MODE="dry-run"
+            shift
+            ;;
+        --foreground|--no-detach)
+            DETACH=0
+            shift
+            ;;
+        --session)
+            SESSION_FILE="${2:-}"
+            shift 2
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: kitty-tmux-restore [OPTIONS]
+
+Options:
+  -l, --list          Display saved Kitty windows, tabs, armed guard, and live Tmux readiness
+  -n, --dry-run       Validate session file & Tmux readiness without launching Kitty
+      --session FILE  Use a specific .kitty-session file (default: ~/.local/share/kitty/last.kitty-session)
+      --foreground    Run Kitty in foreground instead of --detach
+  -h, --help          Show this help
+EOF
+            exit 0
+            ;;
+        *)
+            printf '[kitty-tmux-restore] Unknown option: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+list_snapshot() {
+    python3 - "$JSON_FILE" "$SESSION_FILE" "$ARMED_STAMP" <<'PYEOF'
+import json, subprocess, sys
+from pathlib import Path
+
+json_path = Path(sys.argv[1])
+sess_path = Path(sys.argv[2])
+armed_path = Path(sys.argv[3])
+
+if not json_path.is_file():
+    print(f"[kitty-tmux-restore] No metadata file found at {json_path}")
+    print("Run `kitty-session-save` first.")
+    sys.exit(1)
+
+data = json.loads(json_path.read_text(encoding="utf-8"))
+live_tmux = set()
+res = subprocess.run(
+    ["tmux", "list-sessions", "-F", "#{session_name}"],
+    capture_output=True, text=True, check=False,
+)
+if res.returncode == 0:
+    live_tmux = {line.strip() for line in res.stdout.splitlines() if line.strip()}
+
+s = data.get("summary", {})
+armed_state = f"ARMED ({armed_path})" if armed_path.exists() else f"DISARMED ({armed_path} absent; --auto save protected)"
+print(
+    f"Saved at: {data.get('saved_at')} | Mode: {data.get('mode')} | "
+    f"Windows: {s.get('os_windows', 0)} | Tabs: {s.get('tabs', 0)} "
+    f"(tmux={s.get('tmux_tabs', 0)}, ssh={s.get('ssh_tabs', 0)}, shell={s.get('shell_tabs', 0)})"
+)
+print(f"Session file: {sess_path} ({'exists' if sess_path.is_file() else 'MISSING'})")
+print(f"Per-boot guard: {armed_state}")
+print()
+
+for ow_i, ow in enumerate(data.get("os_windows", []), 1):
+    print(f"=== OS Window {ow_i} (source={ow.get('source')}, pid={ow.get('kitty_pid')}, focus_tab={ow.get('focused_tab_index', 0)}) ===")
+    print(f"  {'#':<3} {'Title':<16} {'Kind':<10} {'Target / Action':<28} {'Tmux Status':<12} {'CWD'}")
+    print(f"  {'-'*3} {'-'*16} {'-'*10} {'-'*28} {'-'*12} {'-'*24}")
+    for t_i, tab in enumerate(ow.get("tabs", []), 1):
+        title = str(tab.get("title", ""))[:16]
+        for w_i, w in enumerate(tab.get("windows", [])):
+            kind = w.get("kind", "shell")
+            cwd = w.get("cwd", "")
+            if kind == "tmux":
+                ts = w.get("tmux_session", "")
+                action = f"attach -> {ts}"
+                status = "ready" if ts in live_tmux else "needs-restore"
+            elif kind == "ssh":
+                argv = " ".join(w.get("ssh_argv", ["ssh"]))
+                action = f"prefill: {argv}"[:28]
+                status = "-"
+            else:
+                action = "interactive zsh"
+                status = "-"
+            label = str(t_i) if w_i == 0 else f"{t_i}.{w_i+1}"
+            print(f"  {label:<3} {title:<16} {kind:<10} {action:<28} {status:<12} {cwd}")
+    print()
+PYEOF
+}
+
+if [[ "$MODE" == "list" ]]; then
+    list_snapshot
+    exit $?
+fi
+
+if [[ ! -s "$SESSION_FILE" ]]; then
+    printf '[kitty-tmux-restore] Session file missing or empty: %s\n' "$SESSION_FILE" >&2
+    printf 'Run `kitty-session-save` first.\n' >&2
+    exit 1
+fi
+
+if [[ "$MODE" == "dry-run" ]]; then
+    echo "=== Kitty + Tmux Restore Dry-Run ==="
+    echo "Session file: $SESSION_FILE"
+    echo "Kitty binary: $KITTY_BIN"
+    if [[ -e "$ARMED_STAMP" ]]; then
+        echo "Per-boot guard: ARMED ($ARMED_STAMP)"
+    else
+        echo "Per-boot guard: DISARMED ($ARMED_STAMP absent; --auto save protected until restore/manual save)"
+    fi
+    echo ""
+    echo "--- Kitty 0.49.2 Parser Check ---"
+    "$KITTY_BIN" +runpy '
+import sys
+from pathlib import Path
+from kitty.config import load_config
+from kitty.session import parse_session
+
+p = Path(sys.argv[1])
+opts = load_config()
+sessions = list(parse_session(p.read_text(encoding="utf-8"), opts))
+total_tabs = sum(len(s.tabs) for s in sessions)
+total_wins = sum(len(t.windows) for s in sessions for t in s.tabs)
+print(f"PASS: kitty.session.parse_session parsed {len(sessions)} OS window(s), {total_tabs} tab(s), {total_wins} pane(s)")
+' "$SESSION_FILE"
+    echo ""
+    echo "--- Tmux Readiness ---"
+    if tmux list-sessions >/dev/null 2>&1; then
+        echo "Tmux server: running ($(tmux list-sessions | wc -l) session(s))"
+    else
+        echo "Tmux server: NOT running (restore will bootstrap tmux-continuum/resurrect single-flight before launching Kitty)"
+    fi
+    echo ""
+    if [[ -f "$JSON_FILE" ]]; then
+        list_snapshot
+    fi
+    echo "--- Session File Contents ---"
+    cat "$SESSION_FILE"
+    exit 0
+fi
+
+# Normal restore: pre-warm tmux sessions single-flight BEFORE spawning Kitty tabs
+if grep -q 'kitty-tmux-attach' "$SESSION_FILE" 2>/dev/null; then
+    if [[ -x "$TMUX_ATTACH_BIN" ]]; then
+        "$TMUX_ATTACH_BIN" --bootstrap-only || true
+    fi
+fi
+
+# Arm per-boot tmpfs guard so subsequent 15-min --auto saves resume for this boot
+(
+    umask 077
+    printf '%s restore\n' "$(date -Iseconds)" >"$ARMED_STAMP"
+) 2>/dev/null || true
+
+if [[ "$DETACH" -eq 1 ]]; then
+    exec "$KITTY_BIN" --detach --session "$SESSION_FILE"
+else
+    exec "$KITTY_BIN" --session "$SESSION_FILE"
+fi
