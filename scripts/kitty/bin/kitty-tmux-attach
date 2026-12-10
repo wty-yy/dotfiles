@@ -10,7 +10,7 @@ RESURRECT_RESTORE="${HOME}/.tmux/plugins/tmux-resurrect/scripts/restore.sh"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
 LOCK_FILE="${RUNTIME_DIR}/kitty-tmux-restore.lock"
 BOOTSTRAP_SESSION="__kitty_bootstrap"
-WAIT_TIMEOUT_SECS="${KITTY_TMUX_WAIT_SECS:-20}"
+WAIT_TIMEOUT_SECS="${KITTY_TMUX_WAIT_SECS:-45}"
 
 TARGET_SHELL="${SHELL:-/usr/bin/zsh}"
 [[ -x "$TARGET_SHELL" ]] || TARGET_SHELL="/usr/bin/zsh"
@@ -45,9 +45,13 @@ restore_is_running() {
     pgrep -u "$UID" -f 'tmux-resurrect/scripts/restore\.sh' >/dev/null 2>&1
 }
 
+plugin_init_is_running() {
+    pgrep -u "$UID" -f '(__apply_plugins|tmux-continuum/scripts/continuum_restore\.sh|tmux/plugins/tpm/tpm)' >/dev/null 2>&1
+}
+
 has_non_bootstrap_sessions() {
     local sessions
-    sessions="$(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)"
+    sessions="$(tmux list-sessions -F '#{session_name}' 2>/dev/null 9>&- || true)"
     [[ -n "$sessions" ]] || return 1
     while IFS= read -r s; do
         [[ -n "$s" && "$s" != "$BOOTSTRAP_SESSION" ]] && return 0
@@ -57,7 +61,7 @@ has_non_bootstrap_sessions() {
 
 has_only_blank_session() {
     local sessions count=0
-    sessions="$(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)"
+    sessions="$(tmux list-sessions -F '#{session_name}' 2>/dev/null 9>&- || true)"
     [[ -n "$sessions" ]] || return 0
     while IFS= read -r s; do
         [[ -z "$s" ]] && continue
@@ -71,7 +75,7 @@ has_only_blank_session() {
 
 target_ready() {
     if [[ -n "$SESSION_NAME" ]]; then
-        tmux has-session -t "=$SESSION_NAME" 2>/dev/null
+        tmux has-session -t "=$SESSION_NAME" 2>/dev/null 9>&-
     else
         has_non_bootstrap_sessions
     fi
@@ -91,14 +95,19 @@ wait_for_restore_or_target() {
 }
 
 cleanup_bootstrap_session() {
-    if tmux has-session -t "=$BOOTSTRAP_SESSION" 2>/dev/null && has_non_bootstrap_sessions; then
+    if tmux has-session -t "=$BOOTSTRAP_SESSION" 2>/dev/null 9>&- && has_non_bootstrap_sessions; then
         local attached
         # Use list-sessions (works even when 0 tmux clients are attached; display-message fails without a client)
-        attached="$(tmux list-sessions -F '#{session_name}:#{session_attached}' 2>/dev/null | awk -F: -v s="$BOOTSTRAP_SESSION" '$1 == s {print $2; exit}')"
+        attached="$(tmux list-sessions -F '#{session_name}:#{session_attached}' 2>/dev/null 9>&- | awk -F: -v s="$BOOTSTRAP_SESSION" '$1 == s {print $2; exit}')"
         if [[ "${attached:-1}" == "0" ]]; then
-            tmux kill-session -t "=$BOOTSTRAP_SESSION" 2>/dev/null || true
+            tmux kill-session -t "=$BOOTSTRAP_SESSION" 2>/dev/null 9>&- || true
         fi
     fi
+}
+
+release_lock() {
+    flock -u 9 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
 }
 
 # Fast path: target already exists and no restore in flight
@@ -111,31 +120,46 @@ fi
 ensure_tmux_restored() {
     # Single-flight lock across all concurrently opening Kitty tabs
     exec 9>"$LOCK_FILE"
+    trap 'release_lock' EXIT
     flock 9
 
     if target_ready && ! restore_is_running; then
         cleanup_bootstrap_session
-        flock -u 9
-        exec 9>&-
+        release_lock
+        trap - EXIT
         return 0
     fi
 
     local server_started_here=0
-    if ! tmux list-sessions >/dev/null 2>&1; then
+    if ! tmux list-sessions >/dev/null 2>&1 9>&-; then
         if [[ -e "$RESURRECT_LAST" ]]; then
             # Starting the first detached session automatically triggers tmux-continuum
-            # (@continuum-restore 'on') after its built-in ~1s delay.
-            tmux -u new-session -d -s "$BOOTSTRAP_SESSION" 2>/dev/null || true
+            # (@continuum-restore 'on') after plugin init + its built-in ~1s delay.
+            # Close fd 9 so the daemonized tmux server never inherits the flock fd.
+            tmux -u new-session -d -s "$BOOTSTRAP_SESSION" </dev/null >/dev/null 2>&1 9>&- || true
             server_started_here=1
         fi
     fi
 
-    if [[ "$server_started_here" -eq 1 ]]; then
-        # Give tmux-continuum up to 4.5s to start restore.sh naturally (avoids double-restore)
-        local i
-        for ((i = 0; i < 18; i++)); do
+    if [[ "$server_started_here" -eq 1 ]] || plugin_init_is_running; then
+        # Wait for gpakosz/.tmux __apply_plugins / TPM / continuum_restore.sh to kick off
+        # restore.sh naturally. Cap at 12s (just past continuum's 10s auto_restore_max_delay)
+        # when restore.sh already exists so a slow/offline git check never stalls restore or
+        # races with a late continuum trigger; allow up to 30s if plugins are installing.
+        local init_steps=48 idle_steps=0 i
+        [[ -x "$RESURRECT_RESTORE" ]] || init_steps=120
+        for ((i = 0; i < init_steps; i++)); do
             if restore_is_running || has_non_bootstrap_sessions; then
                 break
+            fi
+            if plugin_init_is_running; then
+                idle_steps=0
+            else
+                idle_steps=$((idle_steps + 1))
+                # 2.0s grace after plugin init ends (covers continuum_restore.sh's sleep 1)
+                if [[ "$idle_steps" -ge 8 ]]; then
+                    break
+                fi
             fi
             sleep 0.25
         done
@@ -147,38 +171,53 @@ ensure_tmux_restored() {
     fi
 
     # Fallback: if server is up with only a blank/bootstrap session and restore didn't fire
-    # (e.g., continuum disabled or halt file absent), trigger restore.sh once per tmux server PID.
-    if tmux list-sessions >/dev/null 2>&1 && [[ -x "$RESURRECT_RESTORE" ]] && [[ -e "$RESURRECT_LAST" ]]; then
+    # (e.g., continuum disabled, slow/offline plugin init, or halt file absent), trigger
+    # restore.sh once per tmux server PID via `tmux run-shell -b`.
+    if tmux list-sessions >/dev/null 2>&1 9>&- && [[ -x "$RESURRECT_RESTORE" ]] && [[ -e "$RESURRECT_LAST" ]]; then
         if ! target_ready && has_only_blank_session && ! restore_is_running; then
-            local tmux_pid stamp_file
-            tmux_pid="$(tmux display-message -p '#{pid}' 2>/dev/null || echo "")"
+            local tmux_pid stamp_file restore_cmd j
+            tmux_pid="$(tmux display-message -p '#{pid}' 2>/dev/null 9>&- || echo "")"
             stamp_file="${RUNTIME_DIR}/kitty-tmux-restored-${tmux_pid:-unknown}.stamp"
             if [[ -n "$tmux_pid" && ! -f "$stamp_file" ]]; then
                 # Brief grace period in case continuum_restore.sh is still inside its `sleep 1`
                 sleep 1.5
                 if ! restore_is_running && ! target_ready && has_only_blank_session; then
                     : >"$stamp_file"
-                    "$RESURRECT_RESTORE" </dev/null >/dev/null 2>&1 || true
+                    # CRITICAL: Execute via `tmux run-shell -b` so tmux sets $TMUX to the
+                    # live server's real socket path. Running restore.sh directly outside
+                    # tmux leaves $TMUX empty, causing `tmux -S ""` to spawn a ghost server
+                    # on an empty socket and break session restore.
+                    printf -v restore_cmd '%q' "$RESURRECT_RESTORE"
+                    tmux run-shell -b "$restore_cmd" </dev/null >/dev/null 2>&1 9>&- || true
+                    for ((j = 0; j < 12; j++)); do
+                        if restore_is_running || has_non_bootstrap_sessions; then
+                            break
+                        fi
+                        sleep 0.25
+                    done
                     wait_for_restore_or_target "$WAIT_TIMEOUT_SECS" || true
                 fi
             fi
         fi
     fi
 
-    # Final brief poll if target session is still materializing
-    if ! target_ready; then
+    # Final brief poll if restore is still in flight or only bootstrap exists
+    if ! target_ready && (restore_is_running || has_only_blank_session); then
         wait_for_restore_or_target 5 || true
     fi
 
     cleanup_bootstrap_session
-    flock -u 9
-    exec 9>&-
+    release_lock
+    trap - EXIT
 }
 
 ensure_tmux_restored
 
 if [[ "$BOOTSTRAP_ONLY" -eq 1 ]]; then
-    exit 0
+    if target_ready; then
+        exit 0
+    fi
+    exit 1
 fi
 
 if tmux has-session -t "=$SESSION_NAME" 2>/dev/null; then
@@ -186,6 +225,10 @@ if tmux has-session -t "=$SESSION_NAME" 2>/dev/null; then
 else
     printf '\n[kitty-tmux-attach] Tmux session "%s" was not found after waiting %ss.\n' \
         "$SESSION_NAME" "$WAIT_TIMEOUT_SECS"
+    if [[ ! -x "$RESURRECT_RESTORE" ]]; then
+        printf '[kitty-tmux-attach] Note: tmux-resurrect script not found at %s (reinstall TPM plugins).\n' \
+            "$RESURRECT_RESTORE"
+    fi
     avail="$(tmux list-sessions -F '  - #{session_name} (#{session_windows} windows)' 2>/dev/null || true)"
     if [[ -n "$avail" ]]; then
         printf '[kitty-tmux-attach] Available tmux sessions:\n%s\n' "$avail"

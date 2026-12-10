@@ -413,12 +413,20 @@ import sys
 src, dst, start_marker, end_marker = sys.argv[1:]
 text = pathlib.Path(src).read_text(encoding="utf-8")
 
-block = "\n".join([
+block_lines = [
     start_marker,
     "# Scheme A: tmux layout, scrollback & AI conversation persistence.",
     "# Preserves panes, scrollback, and pre-fills exact AI resume commands",
     "# (agy / agy2 / codex / claude) without auto-pressing Enter on restore.",
     "# Use `tmux-ai-resume --list | --prefill | --run` for interactive control.",
+]
+if "tmux_conf_update_plugins_on_launch" in text or "tmux_conf_uninstall_plugins_on_reload" in text:
+    block_lines.extend([
+        "# Avoid blocking cold tmux restore on GitHub plugin updates or auto-uninstalling TPM on race.",
+        "tmux_conf_update_plugins_on_launch=false",
+        "tmux_conf_uninstall_plugins_on_reload=false",
+    ])
+block_lines.extend([
     "set -g history-limit 20000",
     "set -g @resurrect-capture-pane-contents 'on'",
     "set -g @resurrect-processes 'false'",
@@ -427,6 +435,7 @@ block = "\n".join([
     "set -g @resurrect-hook-post-restore-all '~/.local/bin/tmux-ai-restore'",
     end_marker,
 ])
+block = "\n".join(block_lines)
 
 pattern = re.compile(
     re.escape(start_marker) + r".*?" + re.escape(end_marker),

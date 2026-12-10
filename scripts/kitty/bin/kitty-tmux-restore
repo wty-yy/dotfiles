@@ -167,17 +167,24 @@ print(f"PASS: kitty.session.parse_session parsed {len(sessions)} OS window(s), {
 fi
 
 # Normal restore: pre-warm tmux sessions single-flight BEFORE spawning Kitty tabs
+SHOULD_ARM=1
 if grep -q 'kitty-tmux-attach' "$SESSION_FILE" 2>/dev/null; then
     if [[ -x "$TMUX_ATTACH_BIN" ]]; then
-        "$TMUX_ATTACH_BIN" --bootstrap-only || true
+        if ! "$TMUX_ATTACH_BIN" --bootstrap-only; then
+            SHOULD_ARM=0
+            printf '[kitty-tmux-restore] Warning: tmux bootstrap did not restore sessions; keeping per-boot auto-save guard disarmed.\n' >&2
+        fi
     fi
 fi
 
-# Arm per-boot tmpfs guard so subsequent 15-min --auto saves resume for this boot
-(
-    umask 077
-    printf '%s restore\n' "$(date -Iseconds)" >"$ARMED_STAMP"
-) 2>/dev/null || true
+# Arm per-boot tmpfs guard only when restore succeeded so subsequent 15-min --auto
+# saves never overwrite last.kitty-session with fallback interactive shells.
+if [[ "$SHOULD_ARM" -eq 1 ]]; then
+    (
+        umask 077
+        printf '%s restore\n' "$(date -Iseconds)" >"$ARMED_STAMP"
+    ) 2>/dev/null || true
+fi
 
 if [[ "$DETACH" -eq 1 ]]; then
     exec "$KITTY_BIN" --detach --session "$SESSION_FILE"
